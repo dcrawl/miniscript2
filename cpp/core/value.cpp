@@ -628,8 +628,10 @@ uint32_t value_hash(Value v, int depth) {
     // IsString() branch there): if a tiny string and a heap string with the same
     // bytes hashed differently, they would be equal but land in different
     // buckets, and a map keyed by one could not be read with the other.
-    // get_string_hash already handles both representations, running the same
-    // FNV-1a over the same bytes either way.
+    // get_string_hash already handles both representations: up to
+    // TINY_STRING_MAX_LEN bytes it hashes the tiny-string bits (for a heap
+    // string too, should one that short ever exist), and above that it runs
+    // string_hash over the bytes.
     if (v.IsString())      return get_string_hash(v);
     if (v.IsList())        return list_hash(v, depth);
     if (v.IsMap())         return map_hash(v, depth);

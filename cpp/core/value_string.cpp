@@ -520,16 +520,24 @@ Value Value::Replace(Value from, Value to) const { return string_replace(*this, 
 // ── Hashing ─────────────────────────────────────────────────────────────
 // string_hash(const char*, int) lives in hashing.c.
 
+// Tiny strings are hashed by their Value bits rather than by unpacking their
+// bytes and running string_hash.  This is safe because the tiny encoding is
+// canonical: make_tiny_string always zeroes the unused bytes, so equal content
+// always means equal bits.
+//
+// Every string must still hash by CONTENT, tiny or heap alike (see value_hash
+// in value.cpp).  adopt_ss and make_string keep short strings tiny, so a heap
+// string of TINY_STRING_MAX_LEN bytes or fewer should never exist -- but if one
+// ever does, it is hashed as the tiny string it would have been, so it still
+// agrees with its tiny twin and map lookups stay correct.
 uint32_t get_string_hash(Value v) {
-    if (v.IsTinyString()) {
-        char buf[TINY_STRING_MAX_LEN + 1];
-        int len = (int)(v.bits & 0xFF);
-        for (int i = 0; i < len; i++)
-            buf[i] = (char)((v.bits >> (8 * (i + 1))) & 0xFF);
-        return string_hash(buf, len);
+    if (v.IsTinyString()) return uint64_hash(v.bits);
+    if (v.IsHeapString()) {
+        StringStorage* ss = const_cast<StringStorage*>(heap_string_storage(v));
+        if (ss->lenB <= TINY_STRING_MAX_LEN)
+            return uint64_hash(make_tiny_string(ss->data, ss->lenB).bits);
+        return ss_hash(ss);
     }
-    if (v.IsHeapString())
-        return ss_hash(const_cast<StringStorage*>(heap_string_storage(v)));
     return 0;
 }
 
