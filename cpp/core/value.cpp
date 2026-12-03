@@ -173,17 +173,19 @@ Value Value::make_funcref(MiniScript::FuncDef func, Value outerVars) {
     return GCManager::NewFuncRef(func, outerVars);
 }
 
+// Both read the funcref in place (GetRef): Get() would copy the whole
+// GCFunction, refcounting its FuncDef only to throw the copy away.
 MiniScript::FuncDef Value::FunctionDef() const {
     Value v = *this;
     if (!v.IsFuncRef()) return MiniScript::FuncDef();
-    return GCManager::Functions.Get(v.ItemIndex()).Func;
+    return GCManager::Functions.GetRef(v.ItemIndex()).Func;
 }
 
 
 Value Value::OuterVars() const {
     Value v = *this;
     if (!v.IsFuncRef()) return Value::null;
-    return GCManager::Functions.Get(v.ItemIndex()).OuterVars;
+    return GCManager::Functions.GetRef(v.ItemIndex()).OuterVars;
 }
 
 // ── Arithmetic helpers ──────────────────────────────────────────────────

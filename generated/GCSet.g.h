@@ -320,6 +320,13 @@ class GCFuncRefSetStorage : public GCSetBaseStorage {
 
 	public: GCFunction Get(Int32 idx);
 
+	// Return a reference to the item at idx, to read it in place rather than
+	// copying the struct (which in C++ copies, and refcounts, its FuncDef).  The
+	// reference is invalidated by anything that may grow this set -- that is,
+	// by creating any new funcref -- so use it only on a path that allocates
+	// nothing, and never keep it past that.  (See GCMapSet.GetRef.)
+	public: GCFunction& GetRef(Int32 idx);
+
 	public: void SetFields(Int32 idx, FuncDef func, Value outerVars);
 }; // end of class GCFuncRefSetStorage
 
@@ -525,6 +532,13 @@ struct GCFuncRefSet : public GCSetBase {
 
 	public: inline GCFunction Get(Int32 idx) const;
 
+	// Return a reference to the item at idx, to read it in place rather than
+	// copying the struct (which in C++ copies, and refcounts, its FuncDef).  The
+	// reference is invalidated by anything that may grow this set -- that is,
+	// by creating any new funcref -- so use it only on a path that allocates
+	// nothing, and never keep it past that.  (See GCMapSet.GetRef.)
+	public: inline GCFunction& GetRef(Int32 idx) const;
+
 	public: inline void SetFields(Int32 idx, FuncDef func, Value outerVars) const;
 }; // end of struct GCFuncRefSet
 
@@ -689,6 +703,10 @@ inline List<GCFunction>& GCFuncRefSet::_items() const { return get()->_items; }
 inline void GCFuncRefSet::set__items(List<GCFunction> _v) const { get()->_items = _v; }
 inline GCFunction GCFuncRefSet::Get(Int32 idx) const { return get()->Get(idx); }
 inline GCFunction GCFuncRefSetStorage::Get(Int32 idx) {
+	return _items[idx];
+}
+inline GCFunction& GCFuncRefSet::GetRef(Int32 idx) const { return get()->GetRef(idx); }
+inline GCFunction& GCFuncRefSetStorage::GetRef(Int32 idx) {
 	return _items[idx];
 }
 inline void GCFuncRefSet::SetFields(Int32 idx,FuncDef func,Value outerVars) const { return get()->SetFields(idx, func, outerVars); }

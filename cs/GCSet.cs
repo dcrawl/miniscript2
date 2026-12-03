@@ -527,6 +527,16 @@ public class GCFuncRefSet : GCSetBase {
 		return _items[idx];
 	}
 
+	// Return a reference to the item at idx, to read it in place rather than
+	// copying the struct (which in C++ copies, and refcounts, its FuncDef).  The
+	// reference is invalidated by anything that may grow this set -- that is,
+	// by creating any new funcref -- so use it only on a path that allocates
+	// nothing, and never keep it past that.  (See GCMapSet.GetRef.)
+	[MethodImpl(AggressiveInlining)]
+	public ref GCFunction GetRef(Int32 idx) {
+		return ref CollectionsMarshal.AsSpan(_items)[idx]; // CPP: return _items[idx];
+	}
+
 	[MethodImpl(AggressiveInlining)]
 	public void SetFields(Int32 idx, FuncDef func, Value outerVars) {
 		GCFunction item = _items[idx];
