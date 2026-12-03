@@ -125,6 +125,14 @@ run_benchmark() {
 
     local benchmark_path="tools/benchmarks/$benchmark_file.$file_ext"
 
+    # Not every benchmark has a version in every language (global_from_fn and
+    # map_ops are MiniScript-only).  Skip those: "-" shows as a skipped cell.
+    if [[ ! -f "$benchmark_path" ]]; then
+        echo "    - skipped (no $benchmark_file.$file_ext)" >&2
+        echo "-"
+        return 0
+    fi
+
     # Run benchmark and capture timing and result
     if [[ "$build_type" == "dotnet" ]]; then
         TIME_OUTPUT=$(time (dotnet "$executable" "$benchmark_path" 2>/dev/null) 2>&1)

@@ -1,0 +1,511 @@
+From f01f38d193c6aa5d50e03a5a56fb72d9edc4da9d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 18:06:36 -0400
+Subject: [PATCH] Remove FuncDef refcount traffic from the C++ call/return path
+
+In C++ a FuncDef is a shared_ptr, so each copy is an atomic refcount
+update.  A script call + return made roughly two dozen of them.  This
+change keeps the behavior identical and avoids the copies:
+
+- GCFuncRefSet.GetRef: read a funcref in place.  Value::FunctionDef and
+  Value::OuterVars (cpp/core/value.cpp) use it instead of copying the
+  whole GCFunction.
+- PushCallFrame: writes the CallInfo slot in place and, in C++, moves the
+  caller's FuncDef into the frame and the callee's into currentFunc.
+  Used by ARGBLK, CALL and CALLF.
+- RETURN: tests LocalVarMap in place, reads the popped frame by
+  reference, and moves ReturnFunc back out.
+- NAME / CHKNAME: read only LocalVarMap, not a copy of the whole frame.
+- RunInner: in C++, currentFunc is a reference to CurrentFunction, so
+  SwitchFrame no longer copies one into the other on every switch.
+
+The generated C++ was edited by hand to mirror the C# (the 1.x
+MiniScript needed by tools/transpile.ms was not available); re-run
+`tools/build.sh transpile` and check that it reproduces these files.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01TAoCRK5oD8EdQmbiS4XPTx
+---
+ cpp/core/value.cpp  |  6 ++-
+ cs/GCSet.cs         | 10 +++++
+ cs/VM.cs            | 99 ++++++++++++++++++++++++++++++++++-----------
+ generated/GCSet.g.h | 18 +++++++++
+ generated/VM.g.cpp  | 74 ++++++++++++++++++++++-----------
+ generated/VM.g.h    | 14 +++++++
+ 6 files changed, 173 insertions(+), 48 deletions(-)
+
+diff --git a/cpp/core/value.cpp b/cpp/core/value.cpp
+index 2a982e4..f089004 100644
+--- a/cpp/core/value.cpp
++++ b/cpp/core/value.cpp
+@@ -173,17 +173,19 @@ Value Value::make_funcref(MiniScript::FuncDef func, Value outerVars) {
+     return GCManager::NewFuncRef(func, outerVars);
+ }
+ 
++// Both read the funcref in place (GetRef): Get() would copy the whole
++// GCFunction, refcounting its FuncDef only to throw the copy away.
+ MiniScript::FuncDef Value::FunctionDef() const {
+     Value v = *this;
+     if (!v.IsFuncRef()) return MiniScript::FuncDef();
+-    return GCManager::Functions.Get(v.ItemIndex()).Func;
++    return GCManager::Functions.GetRef(v.ItemIndex()).Func;
+ }
+ 
+ 
+ Value Value::OuterVars() const {
+     Value v = *this;
+     if (!v.IsFuncRef()) return Value::null;
+-    return GCManager::Functions.Get(v.ItemIndex()).OuterVars;
++    return GCManager::Functions.GetRef(v.ItemIndex()).OuterVars;
+ }
+ 
+ // ── Arithmetic helpers ──────────────────────────────────────────────────
+diff --git a/cs/GCSet.cs b/cs/GCSet.cs
+index d57e8d6..70c8fdc 100644
+--- a/cs/GCSet.cs
++++ b/cs/GCSet.cs
+@@ -527,6 +527,16 @@ public class GCFuncRefSet : GCSetBase {
+ 		return _items[idx];
+ 	}
+ 
++	// Return a reference to the item at idx, to read it in place rather than
++	// copying the struct (which in C++ copies, and refcounts, its FuncDef).  The
++	// reference is invalidated by anything that may grow this set -- that is,
++	// by creating any new funcref -- so use it only on a path that allocates
++	// nothing, and never keep it past that.  (See GCMapSet.GetRef.)
++	[MethodImpl(AggressiveInlining)]
++	public ref GCFunction GetRef(Int32 idx) {
++		return ref CollectionsMarshal.AsSpan(_items)[idx]; // CPP: return _items[idx];
++	}
++
+ 	[MethodImpl(AggressiveInlining)]
+ 	public void SetFields(Int32 idx, FuncDef func, Value outerVars) {
+ 		GCFunction item = _items[idx];
+diff --git a/cs/VM.cs b/cs/VM.cs
+index 60acc76..4d623d4 100644
+--- a/cs/VM.cs
++++ b/cs/VM.cs
+@@ -1845,7 +1845,13 @@ public class VM {
+ 		// Copy instance variables to locals for performance
+ 		Int32 pc = PC;
+ 		Int32 baseIndex = BaseIndex;
+-		FuncDef currentFunc = CurrentFunction;
++		// In C++, currentFunc is not a copy but another name for CurrentFunction.
++		// The two are equal at every point the loop reads either (SwitchFrame
++		// sets both, and every path that changes CurrentFunction behind the
++		// loop's back -- PushCall, ManuallyPushCall, RunFunction -- is followed
++		// by a resync or a stop).  Keeping one FuncDef instead of two saves a
++		// refcount update pair on every frame switch; see SwitchFrame.
++		FuncDef currentFunc = CurrentFunction; // CPP: FuncDef& currentFunc = CurrentFunction;
+ 
+ 		// localStack (below) gives direct access to the current frame's registers.
+ 		// It is a Span (C#) or raw pointer (C++) into the register stack, so it
+@@ -2202,9 +2208,11 @@ public class VM {
+ 					// NAME for them (see notes/GLOBALS.md).  A hand-written .msa can
+ 					// still name a register at base 0, but that is a register name,
+ 					// not a global.
+-					CallInfo nameFrame = callStack[callStackTop - 1];
+-					if (!nameFrame.LocalVarMap.IsNull()) {
+-						nameFrame.LocalVarMap.MapToRegister(valC,
++					// (Read just the field: copying the whole CallInfo would cost a
++					// FuncDef refcount update pair in C++, on every local assignment.)
++					Value nameMap = callStack[callStackTop - 1].LocalVarMap;
++					if (!nameMap.IsNull()) {
++						nameMap.MapToRegister(valC,
+ 							stack,
+ 							baseIndex + a);
+ 					}
+@@ -2229,10 +2237,10 @@ public class VM {
+ 						// local can be.  The load that follows reaches it the same way
+ 						// LOADC's fallback does; all we ask here is that it exists.
+ 						Boolean chkFound = false;
+-						CallInfo chkFrame = callStack[callStackTop - 1];
+-						if (!chkFrame.LocalVarMap.IsNull()) {
++						Value chkMap = callStack[callStackTop - 1].LocalVarMap;
++						if (!chkMap.IsNull()) {
+ 							Value chkValue;
+-							chkFound = chkFrame.LocalVarMap.TryGet(valC, out chkValue);
++							chkFound = chkMap.TryGet(valC, out chkValue);
+ 						}
+ 						if (!chkFound) {
+ 							RaiseRuntimeError("Undefined Local Identifier: '{0}' is not yet assigned in this scope", valC);
+@@ -2920,11 +2928,11 @@ public class VM {
+ 					}
+ 
+ 					val = valC.OuterVars();
+-					callStack[callStackTop] = new CallInfo(nextPC, baseIndex, currentFunc, resultReg, val);
+-					callStackTop++;
++					// Push the caller's frame and switch to callee (callee is not
++					// used after this; see PushCallFrame).
++					PushCallFrame(nextPC, baseIndex, ref currentFunc, callee, resultReg, val); // CPP: PushCallFrame(nextPC, baseIndex, currentFunc, callee, resultReg, val);
+ 
+ 					baseIndex = calleeBase;
+-					currentFunc = callee; // Switch to callee function
+ 					pc = 0; // Start at beginning of callee code
+ 					SwitchFrame(currentFunc, baseIndex, ref curFunc, ref codeCount, ref curCode, ref curConstants, ref localStack); // CPP:
+ 					// CPP: SwitchFrame(currentFunc, baseIndex, curFuncRaw, codeCount, curCode, curConstants, localStack);
+@@ -2963,19 +2971,19 @@ public class VM {
+ 					if (callStackTop >= callStack.Count && !GrowCallStack()) {
+ 						break;
+ 					}
+-					callStack[callStackTop] = new CallInfo(pc, baseIndex, currentFunc);
+-					callStackTop++;
++					// Push return info and switch to callee (callee is not used after
++					// this; see PushCallFrame)
++					PushCallFrame(pc, baseIndex, ref currentFunc, callee, -1, Value.Null); // CPP: PushCallFrame(pc, baseIndex, currentFunc, callee, -1, Value::Null);
+ 
+ 					// Switch to callee frame: base slides to argument window
+ 					baseIndex += a;
+ 					// Note: ApplyPendingContext skipped for CALLF (only needed for method dispatch via CALL)
+ 					pc = 0; // Start at beginning of callee code
+-					currentFunc = callee; // Switch to callee function
+ 					// Verify (and grow if needed) the frame BEFORE SwitchFrame, since
+ 					// growing the stack invalidates localStack.  No frame writes happen
+ 					// before the next opcode, so on overflow (which raises and halts)
+ 					// we just fall through.
+-					EnsureFrame(baseIndex, callee.MaxRegs);
++					EnsureFrame(baseIndex, currentFunc.MaxRegs);
+ 					SwitchFrame(currentFunc, baseIndex, ref curFunc, ref codeCount, ref curCode, ref curConstants, ref localStack); // CPP:
+ 					// CPP: SwitchFrame(currentFunc, baseIndex, curFuncRaw, codeCount, curCode, curConstants, localStack);
+ 					break;
+@@ -3053,13 +3061,13 @@ public class VM {
+ 					if (callStackTop >= callStack.Count && !GrowCallStack()) {
+ 						break;
+ 					}
+-					callStack[callStackTop] = new CallInfo(pc, baseIndex, currentFunc, a, valD);
+-					callStackTop++;
++					// Push the caller's frame and switch to callee (callee is not
++					// used after this; see PushCallFrame).
++					PushCallFrame(pc, baseIndex, ref currentFunc, callee, a, valD); // CPP: PushCallFrame(pc, baseIndex, currentFunc, callee, a, valD);
+ 
+ 					// Set up call frame starting at baseIndex + b
+ 					baseIndex = calleeBase;
+ 					pc = 0; // Start at beginning of callee code
+-					currentFunc = callee; // Switch to callee function
+ 					SwitchFrame(currentFunc, baseIndex, ref curFunc, ref codeCount, ref curCode, ref curConstants, ref localStack); // CPP:
+ 					// CPP: SwitchFrame(currentFunc, baseIndex, curFuncRaw, codeCount, curCode, curConstants, localStack);
+ 					break;
+@@ -3363,8 +3371,11 @@ public class VM {
+ 
+ 					// Gather the current execution-context frame's locals VarMap if one exists
+ 					// (makes closure values survive beyond the function's lifetime).
+-					CallInfo frame = callStack[callStackTop - 1];
+-					if (!frame.LocalVarMap.IsNull()) {
++					// (Test the field in place first: copying the whole CallInfo, as
++					// the body below does, costs FuncDef refcount updates in C++,
++					// and most frames never had a locals map.)
++					if (!callStack[callStackTop - 1].LocalVarMap.IsNull()) {
++						CallInfo frame = callStack[callStackTop - 1];
+ 						frame.LocalVarMap.Gather();
+ 						frame.LocalVarMap = Value.Null;
+ 						callStack[callStackTop - 1] = frame;  // write back (CallInfo is a struct)
+@@ -3416,11 +3427,14 @@ public class VM {
+ 						return val;
+ 					}
+ 
+-					// Restore the caller's execution state from its frame.
+-					CallInfo callInfo = callStack[callStackTop];
++					// Restore the caller's execution state from its frame.  In C++,
++					// read the frame in place and move its FuncDef out rather than
++					// copying it (the frame has just been popped, so nothing reads
++					// that slot again; see PushCallFrame).
++					CallInfo callInfo = callStack[callStackTop]; // CPP: CallInfo& callInfo = callStack[callStackTop];
+ 					pc = callInfo.ReturnPC;
+ 					baseIndex = callInfo.ReturnBase;
+-					currentFunc = callInfo.ReturnFunc;
++					currentFunc = callInfo.ReturnFunc; // CPP: currentFunc = std::move(callInfo.ReturnFunc);
+ 					SwitchFrame(currentFunc, baseIndex, ref curFunc, ref codeCount, ref curCode, ref curConstants, ref localStack); // CPP:
+ 					// CPP: SwitchFrame(currentFunc, baseIndex, curFuncRaw, codeCount, curCode, curConstants, localStack);
+ 
+@@ -3756,7 +3770,9 @@ public class VM {
+ 			Value* &localStack) {
+ 		// Keep the frame-identifying fields current at every frame switch, so
+ 		// BuildStackTrace is accurate at any point (paired with PC = pc in the loop).
+-		CurrentFunction = currentFunc;
++		// RunInner's currentFunc *is* CurrentFunction in C++, so then there is
++		// nothing to copy (and copying would cost a refcount update pair).
++		if (&currentFunc != &CurrentFunction) CurrentFunction = currentFunc;
+ 		BaseIndex = baseIndex;
+ 		curFuncRaw = currentFunc.get_storage();
+ 		codeCount = curFuncRaw->Code.Count();
+@@ -3767,6 +3783,43 @@ public class VM {
+ 	}
+ 	*** END CPP_ONLY ***/
+ 
++	// Push a call frame recording where to return to (returnPC, returnBase, and
++	// the calling function, currentFunc), then make callee the current function.
++	// The caller must have made room on the call stack already (GrowCallStack).
++	//
++	// In C#, this is just the CallInfo push and the assignment.  In C++, a
++	// FuncDef is a shared_ptr, and copying one is an atomic refcount update; the
++	// straightforward code (construct a temporary CallInfo, copy it into the
++	// stack slot, then copy callee into currentFunc) made several of those on
++	// every call.  So the C++ version writes the slot in place and *moves* the
++	// two FuncDefs: the caller's handle into the frame, and callee's into
++	// currentFunc.  That leaves callee empty, so the call site must not use it
++	// afterward (use currentFunc instead).  RETURN moves the handle back out.
++	//*** BEGIN CS_ONLY ***
++	[MethodImpl(AggressiveInlining)]
++	private void PushCallFrame(Int32 returnPC, Int32 returnBase, ref FuncDef currentFunc,
++			FuncDef callee, Int32 copyToReg, Value outerVars) {
++		callStack[callStackTop] = new CallInfo(returnPC, returnBase, currentFunc, copyToReg, outerVars);
++		callStackTop++;
++		currentFunc = callee;
++	}
++	//*** END CS_ONLY ***
++	// H: void PushCallFrame(Int32 returnPC, Int32 returnBase, FuncDef& currentFunc, FuncDef& callee, Int32 copyToReg, Value outerVars);
++	/*** BEGIN CPP_ONLY ***
++	FORCE_INLINE void VMStorage::PushCallFrame(Int32 returnPC, Int32 returnBase,
++			FuncDef& currentFunc, FuncDef& callee, Int32 copyToReg, Value outerVars) {
++		CallInfo& ci = callStack[callStackTop];
++		ci.ReturnPC = returnPC;
++		ci.ReturnBase = returnBase;
++		ci.ReturnFunc = std::move(currentFunc);
++		ci.CopyResultToReg = copyToReg;
++		ci.LocalVarMap = Value::Null;
++		ci.OuterVarMap = outerVars;
++		callStackTop++;
++		currentFunc = std::move(callee);
++	}
++	*** END CPP_ONLY ***/
++
+ 	// ── Global-reference resolution (GLOADC / GLOADV / GSTORE) ────────────────
+ 	//
+ 	// The cold half of a global access.  The function's cached slot indices were
+diff --git a/generated/GCSet.g.h b/generated/GCSet.g.h
+index de2685f..9a7c32d 100644
+--- a/generated/GCSet.g.h
++++ b/generated/GCSet.g.h
+@@ -320,6 +320,13 @@ class GCFuncRefSetStorage : public GCSetBaseStorage {
+ 
+ 	public: GCFunction Get(Int32 idx);
+ 
++	// Return a reference to the item at idx, to read it in place rather than
++	// copying the struct (which in C++ copies, and refcounts, its FuncDef).  The
++	// reference is invalidated by anything that may grow this set -- that is,
++	// by creating any new funcref -- so use it only on a path that allocates
++	// nothing, and never keep it past that.  (See GCMapSet.GetRef.)
++	public: GCFunction& GetRef(Int32 idx);
++
+ 	public: void SetFields(Int32 idx, FuncDef func, Value outerVars);
+ }; // end of class GCFuncRefSetStorage
+ 
+@@ -525,6 +532,13 @@ struct GCFuncRefSet : public GCSetBase {
+ 
+ 	public: inline GCFunction Get(Int32 idx) const;
+ 
++	// Return a reference to the item at idx, to read it in place rather than
++	// copying the struct (which in C++ copies, and refcounts, its FuncDef).  The
++	// reference is invalidated by anything that may grow this set -- that is,
++	// by creating any new funcref -- so use it only on a path that allocates
++	// nothing, and never keep it past that.  (See GCMapSet.GetRef.)
++	public: inline GCFunction& GetRef(Int32 idx) const;
++
+ 	public: inline void SetFields(Int32 idx, FuncDef func, Value outerVars) const;
+ }; // end of struct GCFuncRefSet
+ 
+@@ -691,6 +705,10 @@ inline GCFunction GCFuncRefSet::Get(Int32 idx) const { return get()->Get(idx); }
+ inline GCFunction GCFuncRefSetStorage::Get(Int32 idx) {
+ 	return _items[idx];
+ }
++inline GCFunction& GCFuncRefSet::GetRef(Int32 idx) const { return get()->GetRef(idx); }
++inline GCFunction& GCFuncRefSetStorage::GetRef(Int32 idx) {
++	return _items[idx];
++}
+ inline void GCFuncRefSet::SetFields(Int32 idx,FuncDef func,Value outerVars) const { return get()->SetFields(idx, func, outerVars); }
+ inline void GCFuncRefSetStorage::SetFields(Int32 idx,FuncDef func,Value outerVars) {
+ 	GCFunction item = _items[idx];
+diff --git a/generated/VM.g.cpp b/generated/VM.g.cpp
+index 5fb5fd7..61434a5 100644
+--- a/generated/VM.g.cpp
++++ b/generated/VM.g.cpp
+@@ -1293,7 +1293,13 @@ Value VMStorage::RunInner(UInt32 maxCycles,double deadline) {
+ 	// Copy instance variables to locals for performance
+ 	Int32 pc = PC;
+ 	Int32 baseIndex = BaseIndex;
+-	FuncDef currentFunc = CurrentFunction;
++	// In C++, currentFunc is not a copy but another name for CurrentFunction.
++	// The two are equal at every point the loop reads either (SwitchFrame
++	// sets both, and every path that changes CurrentFunction behind the
++	// loop's back -- PushCall, ManuallyPushCall, RunFunction -- is followed
++	// by a resync or a stop).  Keeping one FuncDef instead of two saves a
++	// refcount update pair on every frame switch; see SwitchFrame.
++	FuncDef& currentFunc = CurrentFunction;
+ 
+ 	// localStack (below) gives direct access to the current frame's registers.
+ 	// It is a Span (C#) or raw pointer (C++) into the register stack, so it
+@@ -1643,9 +1649,11 @@ Value VMStorage::RunInner(UInt32 maxCycles,double deadline) {
+ 				// NAME for them (see notes/GLOBALS.md).  A hand-written .msa can
+ 				// still name a register at base 0, but that is a register name,
+ 				// not a global.
+-				CallInfo nameFrame = callStack[callStackTop - 1];
+-				if (!nameFrame.LocalVarMap.IsNull()) {
+-					nameFrame.LocalVarMap.MapToRegister(valC,
++				// (Read just the field: copying the whole CallInfo would cost a
++				// FuncDef refcount update pair in C++, on every local assignment.)
++				Value nameMap = callStack[callStackTop - 1].LocalVarMap;
++				if (!nameMap.IsNull()) {
++					nameMap.MapToRegister(valC,
+ 						stack,
+ 						baseIndex + a);
+ 				}
+@@ -1670,10 +1678,10 @@ Value VMStorage::RunInner(UInt32 maxCycles,double deadline) {
+ 					// local can be.  The load that follows reaches it the same way
+ 					// LOADC's fallback does; all we ask here is that it exists.
+ 					Boolean chkFound = Boolean(false);
+-					CallInfo chkFrame = callStack[callStackTop - 1];
+-					if (!chkFrame.LocalVarMap.IsNull()) {
++					Value chkMap = callStack[callStackTop - 1].LocalVarMap;
++					if (!chkMap.IsNull()) {
+ 						Value chkValue;
+-						chkFound = chkFrame.LocalVarMap.TryGet(valC, &chkValue);
++						chkFound = chkMap.TryGet(valC, &chkValue);
+ 					}
+ 					if (!chkFound) {
+ 						RaiseRuntimeError("Undefined Local Identifier: '{0}' is not yet assigned in this scope", valC);
+@@ -2358,11 +2366,11 @@ Value VMStorage::RunInner(UInt32 maxCycles,double deadline) {
+ 				}
+ 
+ 				val = valC.OuterVars();
+-				callStack[callStackTop] = CallInfo(nextPC, baseIndex, currentFunc, resultReg, val);
+-				callStackTop++;
++				// Push the caller's frame and switch to callee (callee is not
++				// used after this; see PushCallFrame).
++				PushCallFrame(nextPC, baseIndex, currentFunc, callee, resultReg, val);
+ 
+ 				baseIndex = calleeBase;
+-				currentFunc = callee; // Switch to callee function
+ 				pc = 0; // Start at beginning of callee code
+ 				SwitchFrame(currentFunc, baseIndex, curFuncRaw, codeCount, curCode, curConstants, localStack);
+ 				VM_NEXT();
+@@ -2400,19 +2408,19 @@ Value VMStorage::RunInner(UInt32 maxCycles,double deadline) {
+ 				if (callStackTop >= callStack.Count() && !GrowCallStack()) {
+ 					VM_NEXT();
+ 				}
+-				callStack[callStackTop] = CallInfo(pc, baseIndex, currentFunc);
+-				callStackTop++;
++				// Push return info and switch to callee (callee is not used after
++				// this; see PushCallFrame)
++				PushCallFrame(pc, baseIndex, currentFunc, callee, -1, Value::Null);
+ 
+ 				// Switch to callee frame: base slides to argument window
+ 				baseIndex += a;
+ 				// Note: ApplyPendingContext skipped for CALLF (only needed for method dispatch via CALL)
+ 				pc = 0; // Start at beginning of callee code
+-				currentFunc = callee; // Switch to callee function
+ 				// Verify (and grow if needed) the frame BEFORE SwitchFrame, since
+ 				// growing the stack invalidates localStack.  No frame writes happen
+ 				// before the next opcode, so on overflow (which raises and halts)
+ 				// we just fall through.
+-				EnsureFrame(baseIndex, callee.MaxRegs());
++				EnsureFrame(baseIndex, currentFunc.MaxRegs());
+ 				SwitchFrame(currentFunc, baseIndex, curFuncRaw, codeCount, curCode, curConstants, localStack);
+ 				VM_NEXT();
+ 			}
+@@ -2488,13 +2496,13 @@ Value VMStorage::RunInner(UInt32 maxCycles,double deadline) {
+ 				if (callStackTop >= callStack.Count() && !GrowCallStack()) {
+ 					VM_NEXT();
+ 				}
+-				callStack[callStackTop] = CallInfo(pc, baseIndex, currentFunc, a, valD);
+-				callStackTop++;
++				// Push the caller's frame and switch to callee (callee is not
++				// used after this; see PushCallFrame).
++				PushCallFrame(pc, baseIndex, currentFunc, callee, a, valD);
+ 
+ 				// Set up call frame starting at baseIndex + b
+ 				baseIndex = calleeBase;
+ 				pc = 0; // Start at beginning of callee code
+-				currentFunc = callee; // Switch to callee function
+ 				SwitchFrame(currentFunc, baseIndex, curFuncRaw, codeCount, curCode, curConstants, localStack);
+ 				VM_NEXT();
+ 			}
+@@ -2795,8 +2803,11 @@ Value VMStorage::RunInner(UInt32 maxCycles,double deadline) {
+ 
+ 				// Gather the current execution-context frame's locals VarMap if one exists
+ 				// (makes closure values survive beyond the function's lifetime).
+-				CallInfo frame = callStack[callStackTop - 1];
+-				if (!frame.LocalVarMap.IsNull()) {
++				// (Test the field in place first: copying the whole CallInfo, as
++				// the body below does, costs FuncDef refcount updates in C++,
++				// and most frames never had a locals map.)
++				if (!callStack[callStackTop - 1].LocalVarMap.IsNull()) {
++					CallInfo frame = callStack[callStackTop - 1];
+ 					frame.LocalVarMap.Gather();
+ 					frame.LocalVarMap = Value::Null;
+ 					callStack[callStackTop - 1] = frame;  // write back (CallInfo is a struct)
+@@ -2848,11 +2859,14 @@ Value VMStorage::RunInner(UInt32 maxCycles,double deadline) {
+ 					return val;
+ 				}
+ 
+-				// Restore the caller's execution state from its frame.
+-				CallInfo callInfo = callStack[callStackTop];
++				// Restore the caller's execution state from its frame.  In C++,
++				// read the frame in place and move its FuncDef out rather than
++				// copying it (the frame has just been popped, so nothing reads
++				// that slot again; see PushCallFrame).
++				CallInfo& callInfo = callStack[callStackTop];
+ 				pc = callInfo.ReturnPC;
+ 				baseIndex = callInfo.ReturnBase;
+-				currentFunc = callInfo.ReturnFunc;
++				currentFunc = std::move(callInfo.ReturnFunc);
+ 				SwitchFrame(currentFunc, baseIndex, curFuncRaw, codeCount, curCode, curConstants, localStack);
+ 
+ 				if (callInfo.CopyResultToReg >= 0) {
+@@ -2990,7 +3004,9 @@ FORCE_INLINE void VMStorage::SwitchFrame(const FuncDef& currentFunc, Int32 baseI
+ 		Value* &localStack) {
+ 	// Keep the frame-identifying fields current at every frame switch, so
+ 	// BuildStackTrace is accurate at any point (paired with PC = pc in the loop).
+-	CurrentFunction = currentFunc;
++	// RunInner's currentFunc *is* CurrentFunction in C++, so then there is
++	// nothing to copy (and copying would cost a refcount update pair).
++	if (&currentFunc != &CurrentFunction) CurrentFunction = currentFunc;
+ 	BaseIndex = baseIndex;
+ 	curFuncRaw = currentFunc.get_storage();
+ 	codeCount = curFuncRaw->Code.Count();
+@@ -2999,6 +3015,18 @@ FORCE_INLINE void VMStorage::SwitchFrame(const FuncDef& currentFunc, Int32 baseI
+ 	// (Read the stack base fresh each time; it moves when the stack grows.)
+ 	localStack = &stack[0] + baseIndex;
+ }
++FORCE_INLINE void VMStorage::PushCallFrame(Int32 returnPC, Int32 returnBase,
++		FuncDef& currentFunc, FuncDef& callee, Int32 copyToReg, Value outerVars) {
++	CallInfo& ci = callStack[callStackTop];
++	ci.ReturnPC = returnPC;
++	ci.ReturnBase = returnBase;
++	ci.ReturnFunc = std::move(currentFunc);
++	ci.CopyResultToReg = copyToReg;
++	ci.LocalVarMap = Value::Null;
++	ci.OuterVarMap = outerVars;
++	callStackTop++;
++	currentFunc = std::move(callee);
++}
+ Int32 VMStorage::ResolveGlobalRef(FuncDef func,Int32 refIdx) {
+ 	_globals.ResolveRefs(func);
+ 	return func.GlobalSlots()[refIdx];
+diff --git a/generated/VM.g.h b/generated/VM.g.h
+index e26e4ef..36ba434 100644
+--- a/generated/VM.g.h
++++ b/generated/VM.g.h
+@@ -705,6 +705,20 @@ class VMStorage : public std::enable_shared_from_this<VMStorage> {
+ 	private: Int32 LookupMember(Value container, Value key, Value* result, Value* superVal);
+ 	void SwitchFrame(const FuncDef& currentFunc, Int32 baseIndex, FuncDefStorage* &curFuncRaw, Int32 &codeCount, UInt32* &curCode, Value* &curConstants, Value* &localStack);
+ 
++	// Push a call frame recording where to return to (returnPC, returnBase, and
++	// the calling function, currentFunc), then make callee the current function.
++	// The caller must have made room on the call stack already (GrowCallStack).
++	//
++	// In C#, this is just the CallInfo push and the assignment.  In C++, a
++	// FuncDef is a shared_ptr, and copying one is an atomic refcount update; the
++	// straightforward code (construct a temporary CallInfo, copy it into the
++	// stack slot, then copy callee into currentFunc) made several of those on
++	// every call.  So the C++ version writes the slot in place and *moves* the
++	// two FuncDefs: the caller's handle into the frame, and callee's into
++	// currentFunc.  That leaves callee empty, so the call site must not use it
++	// afterward (use currentFunc instead).  RETURN moves the handle back out.
++	void PushCallFrame(Int32 returnPC, Int32 returnBase, FuncDef& currentFunc, FuncDef& callee, Int32 copyToReg, Value outerVars);
++
+ 	// Switch all frame-local execution state to the given function.
+ 
+ 	// ── Global-reference resolution (GLOADC / GLOADV / GSTORE) ────────────────
+-- 
+2.43.0
+
