@@ -601,6 +601,24 @@ case "$TARGET" in
         fi
         ;;
     
+    "cpp-pgo")
+        # Profile-guided build: build/cpp/miniscript-pgo, next to the normal
+        # binary.  See the `pgo` target in cpp/Makefile.  Takes a few minutes:
+        # two full builds plus a training run.  Uses the default compiler; pass
+        # e.g. CXX=clang++ CC=clang in the environment to use clang (on Linux,
+        # clang also needs its profile runtime, e.g. libclang-rt-18-dev).
+        if [ ! -f "generated/App.g.cpp" ]; then
+            echo "Transpiled C++ files not found. Run 'transpile' first."
+            exit 1
+        fi
+        echo "Building C++ with profile-guided optimization..."
+        PGO_ARGS=""
+        [ -n "$CXX" ] && PGO_ARGS="$PGO_ARGS CXX=$CXX"
+        [ -n "$CC" ] && PGO_ARGS="$PGO_ARGS CC=$CC"
+        make -C cpp pgo $PGO_ARGS
+        echo "PGO build complete: build/cpp/miniscript-pgo"
+        ;;
+
     "all")
         echo "Building all targets..."
         $0 cs
@@ -755,6 +773,7 @@ case "$TARGET" in
         echo "  cs          - Build C# version only"
         echo "  transpile [file.cs] - Transpile C# to C++ (all files, or single file)"
         echo "  cpp [debug] [goto_mode] [file.cpp] - Build C++ version (or compile single file)"
+        echo "  cpp-pgo     - Build build/cpp/miniscript-pgo with profile-guided optimization"
         echo "  dist <platform> [goto_mode] - Cross-platform dist build via Zig"
         echo "  all         - Build everything (cs + transpile + cpp)"
         echo "  clean       - Clean build artifacts"

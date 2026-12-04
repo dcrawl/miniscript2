@@ -20,7 +20,45 @@ else
     OPT_FLAGS = -O3 -DNDEBUG
 endif
 
-CXXFLAGS = -std=gnu++11 -Wall -Wextra $(OPT_FLAGS) -Icore -I$(GENDIR) -I. $(GOTO_FLAG) $(EDITLINE_DEFINE) -MMD -MP
+# ── Profile-guided optimization (see the `pgo` target below) ────────────────
+# PGO_MODE is set only by the `pgo` target's sub-makes: "gen" builds an
+# instrumented binary, "use" rebuilds with the collected profile.  Unset, it
+# adds nothing, so ordinary builds are unaffected.  The flags go on the C++
+# objects and the link only; editline (C, REPL-only) is built as usual, which
+# also keeps a gcc-built editline linkable into a clang++ build.
+CXX_IS_CLANG := $(shell $(CXX) --version 2>/dev/null | grep -qi clang && echo 1)
+PGO_DIR = $(abspath $(BUILDDIR))/pgo
+PGO_OBJDIR = $(abspath $(BUILDDIR))/obj_pgo
+PGO_TARGET = $(BUILDDIR)/miniscript-pgo
+PGO_INSTR = $(PGO_DIR)/miniscript-instr
+# Training workload: scripts run by the instrumented binary, from the repo root.
+# Override to train on your own code, e.g. make pgo PGO_TRAIN="path/a.ms path/b.ms"
+# (paths relative to the repo root).
+PGO_TRAIN ?= $(patsubst ../%,%,$(wildcard ../tools/benchmarks/*.ms))
+# Also run the test suite while training (PGO_TEST=0 to skip).
+PGO_TEST ?= 1
+# llvm-profdata merges clang's raw profiles.  On macOS it lives behind xcrun.
+LLVM_PROFDATA ?= $(shell xcrun -f llvm-profdata >/dev/null 2>&1 && echo "xcrun llvm-profdata" || echo llvm-profdata)
+
+ifeq ($(PGO_MODE),gen)
+    ifeq ($(CXX_IS_CLANG),1)
+        PGO_FLAGS = -fprofile-generate=$(PGO_DIR)
+    else
+        PGO_FLAGS = -fprofile-generate
+    endif
+else ifeq ($(PGO_MODE),use)
+    ifeq ($(CXX_IS_CLANG),1)
+        PGO_FLAGS = -fprofile-use=$(PGO_DIR)/default.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
+    else
+        # partial-training: code the workload never ran is optimized normally,
+        # not for size, since the training set cannot cover every path.
+        PGO_FLAGS = -fprofile-use -fprofile-partial-training -Wno-missing-profile
+    endif
+else
+    PGO_FLAGS =
+endif
+
+CXXFLAGS = -std=gnu++11 -Wall -Wextra $(OPT_FLAGS) $(PGO_FLAGS) -Icore -I$(GENDIR) -I. $(GOTO_FLAG) $(EDITLINE_DEFINE) -MMD -MP
 CFLAGS = -std=gnu99 -Wall -Wextra $(OPT_FLAGS) -Icore $(GOTO_FLAG) -MMD -MP
 
 # AddressSanitizer flags for debugging
@@ -87,7 +125,7 @@ endif
 ASAN_OBJECTS = $(ASAN_CORE_OBJECTS) $(ASAN_GEN_OBJECTS) $(ASAN_EDITLINE_OBJECTS)
 ASAN_TARGET = $(BUILDDIR)/miniscript_asan
 
-.PHONY: all clean test_string_pool test_simple test_debug_basic test_trivial debug_trivial test_keyboard asan
+.PHONY: all pgo clean test_string_pool test_simple test_debug_basic test_trivial debug_trivial test_keyboard asan
 
 all: $(TARGET)
 
@@ -101,7 +139,32 @@ debug_trivial: $(DEBUG_TRIVIAL)
 test_keyboard: $(TEST_KEYBOARD)
 
 $(TARGET): $(OBJECTS) | $(BUILDDIR)
-	$(CXX) $(OBJECTS) -o $@
+	$(CXX) $(PGO_FLAGS) $(OBJECTS) -o $@
+
+# Profile-guided build: $(PGO_TARGET), alongside (not replacing) the normal
+# binary.  Three steps, each a fresh build in its own object directory:
+#   1. build an instrumented binary,
+#   2. run it on the training scripts and the test suite to record a profile,
+#   3. rebuild with that profile, so the compiler lays out and inlines the
+#      interpreter around the paths that actually run hot.
+# The object directory is absolute because gcc records the profile path at
+# compile time and the training runs from the repo root.  Works with gcc and
+# clang (clang additionally needs llvm-profdata to merge the raw profiles).
+pgo:
+	rm -rf $(PGO_OBJDIR) $(PGO_DIR)
+	mkdir -p $(PGO_DIR)
+	$(MAKE) PGO_MODE=gen OBJDIR=$(PGO_OBJDIR) TARGET=$(PGO_INSTR) $(PGO_INSTR)
+	@echo "Training on: $(PGO_TRAIN)$(if $(filter 1,$(PGO_TEST)), and --test)"
+	cd .. && for f in $(PGO_TRAIN); do $(PGO_INSTR) "$$f" >/dev/null || exit 1; done
+ifeq ($(PGO_TEST),1)
+	cd .. && $(PGO_INSTR) --test >/dev/null
+endif
+ifeq ($(CXX_IS_CLANG),1)
+	$(LLVM_PROFDATA) merge -o $(PGO_DIR)/default.profdata $(PGO_DIR)/*.profraw
+endif
+	rm -f $(PGO_OBJDIR)/*.o
+	$(MAKE) PGO_MODE=use OBJDIR=$(PGO_OBJDIR) TARGET=$(PGO_TARGET) $(PGO_TARGET)
+	@echo "PGO build complete: $(PGO_TARGET)"
 
 # Test program - only needs core objects, not generated ones
 $(TEST_STRING_POOL): $(CORE_OBJECTS) $(OBJDIR)/core_test_string_pool_debug.o | $(BUILDDIR)
