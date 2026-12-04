@@ -704,11 +704,13 @@ class VMStorage : public std::enable_shared_from_this<VMStorage> {
 	// the key was found in, when it was found in a map.
 	private: Int32 LookupMember(Value container, Value key, Value* result, Value* superVal);
 	void SwitchFrame(const FuncDef& currentFunc, Int32 baseIndex, FuncDefStorage* &curFuncRaw, Int32 &codeCount, UInt32* &curCode, Value* &curConstants, Value* &localStack);
+	void PushCallFrame(Int32 returnPC, Int32 returnBase, FuncDef& currentFunc, FuncDef& callee, Int32 copyToReg, Value outerVars);
+
+	// Switch all frame-local execution state to the given function.
 
 	// Push a call frame recording where to return to (returnPC, returnBase, and
 	// the calling function, currentFunc), then make callee the current function.
 	// The caller must have made room on the call stack already (GrowCallStack).
-	//
 	// In C#, this is just the CallInfo push and the assignment.  In C++, a
 	// FuncDef is a shared_ptr, and copying one is an atomic refcount update; the
 	// straightforward code (construct a temporary CallInfo, copy it into the
@@ -717,9 +719,6 @@ class VMStorage : public std::enable_shared_from_this<VMStorage> {
 	// two FuncDefs: the caller's handle into the frame, and callee's into
 	// currentFunc.  That leaves callee empty, so the call site must not use it
 	// afterward (use currentFunc instead).  RETURN moves the handle back out.
-	void PushCallFrame(Int32 returnPC, Int32 returnBase, FuncDef& currentFunc, FuncDef& callee, Int32 copyToReg, Value outerVars);
-
-	// Switch all frame-local execution state to the given function.
 
 	// ── Global-reference resolution (GLOADC / GLOADV / GSTORE) ────────────────
 	// The cold half of a global access.  The function's cached slot indices were
@@ -1466,6 +1465,18 @@ struct VM {
 	private: inline Int32 LookupMember(Value container, Value key, Value* result, Value* superVal) const;
 
 	// Switch all frame-local execution state to the given function.
+
+	// Push a call frame recording where to return to (returnPC, returnBase, and
+	// the calling function, currentFunc), then make callee the current function.
+	// The caller must have made room on the call stack already (GrowCallStack).
+	// In C#, this is just the CallInfo push and the assignment.  In C++, a
+	// FuncDef is a shared_ptr, and copying one is an atomic refcount update; the
+	// straightforward code (construct a temporary CallInfo, copy it into the
+	// stack slot, then copy callee into currentFunc) made several of those on
+	// every call.  So the C++ version writes the slot in place and *moves* the
+	// two FuncDefs: the caller's handle into the frame, and callee's into
+	// currentFunc.  That leaves callee empty, so the call site must not use it
+	// afterward (use currentFunc instead).  RETURN moves the handle back out.
 
 	// ── Global-reference resolution (GLOADC / GLOADV / GSTORE) ────────────────
 	// The cold half of a global access.  The function's cached slot indices were
